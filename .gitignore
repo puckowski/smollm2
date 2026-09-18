@@ -1,0 +1,27 @@
+# Python environments and generated files
+.venv/
+__pycache__/
+*.py[cod]
+.Python
+*.egg-info/
+.coverage
+htmlcov/
+.pytest_cache/
+.ruff_cache/
+
+# Local configuration and logs
+.env
+.env.*
+*.log
+
+# Editor and operating-system noise
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Training outputs and downloaded model artifacts
+outputs/
+models/
+checkpoints/
+wandb/

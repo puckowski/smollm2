@@ -1,0 +1,127 @@
+{
+  "name": "smollm2-threejs-coding",
+  "version": "2.0",
+  "description": "Held-out standalone Three.js coding tasks scored in Chromium.",
+  "tasks": [
+    {
+      "id": "scene-solar-system",
+      "category": "scene-composition",
+      "prompt": "Create a standalone Three.js index.html showing a small animated solar system with a lit sun, three visually distinct orbiting planets, visible orbit paths, a well-framed perspective camera, and responsive resize handling. Use no external assets."
+    },
+    {
+      "id": "scene-orthographic-city",
+      "category": "scene-composition",
+      "prompt": "Create a standalone Three.js index.html showing a colorful low-poly city block from an orthographic isometric camera. Include roads, at least eight varied buildings, moving cars, lighting, an animation loop, and responsive resize handling. Use no external assets."
+    },
+    {
+      "id": "interaction-object-picker",
+      "category": "interaction",
+      "prompt": "Create a standalone interactive Three.js index.html with six labeled-looking colored 3D targets. Raycast on pointer hover to highlight one target and on click remove it, update an HTML score display, and provide a reset button. Handle correct pointer coordinates and resize."
+    },
+    {
+      "id": "interaction-block-editor",
+      "category": "interaction",
+      "prompt": "Create a standalone interactive Three.js Minecraft-style block editor. Show a grid-snapped block platform; click a visible block face to place an adjacent block and shift-click a block to remove it. Use raycasting, prevent deleting the final block, animate the scene, and handle resize."
+    },
+    {
+      "id": "controls-wasd-arena",
+      "category": "controls",
+      "prompt": "Create a standalone Three.js index.html mini-game where WASD moves a player cube around obstacles in a bounded arena using delta time. Use a smooth third-person follow camera, collision boundaries, a visible goal, win feedback, an animation loop, and resize handling."
+    },
+    {
+      "id": "controls-pointer-lock-gallery",
+      "category": "controls",
+      "prompt": "Create a standalone Three.js first-person gallery with pointer-lock mouse look and WASD movement. Include a click-to-start overlay, floor, walls, colorful exhibits, movement constrained inside the room, lighting, an animation loop, and resize handling."
+    },
+    {
+      "id": "game-coin-platforms",
+      "category": "gameplay",
+      "prompt": "Create a standalone Three.js platform coin-collection mini-game. Arrow keys or WASD move a player across several platforms, space jumps with gravity, coins disappear when collected, an HTML score updates, falling resets the player, and collecting every coin shows a win state."
+    },
+    {
+      "id": "game-racer-checkpoints",
+      "category": "gameplay",
+      "prompt": "Create a standalone Three.js top-down checkpoint racer. Arrow keys steer and accelerate a car with simple momentum; numbered-looking checkpoint gates must be crossed in order, the current checkpoint and lap time appear in a HUD, and the camera follows the car. Include resize handling."
+    },
+    {
+      "id": "render-shadows",
+      "category": "rendering",
+      "prompt": "Create a standalone Three.js index.html demonstrating real-time shadows in a small courtyard. Configure renderer shadow maps, a shadow-casting directional light, at least four cast-shadow meshes, a receive-shadow ground, animated movement, visible lighting contrast, and resize handling."
+    },
+    {
+      "id": "render-procedural-textures",
+      "category": "rendering",
+      "prompt": "Create a standalone Three.js index.html demonstrating procedural CanvasTexture materials with no external assets. Apply clearly different generated textures to a rotating cube, sphere, and cylinder, add lighting and a ground plane, animate them, and handle resize."
+    },
+    {
+      "id": "simulation-wave-field",
+      "category": "simulation",
+      "prompt": "Create a standalone Three.js index.html with a dense field of objects forming an animated sine wave. Use instancing or another efficient approach, vary height and color over time, include useful camera framing and lighting, show an FPS-independent animation, and handle resize."
+    },
+    {
+      "id": "simulation-terrain",
+      "category": "simulation",
+      "prompt": "Create a standalone Three.js index.html showing procedurally displaced terrain with vertex colors indicating water, grass, and peaks. Add a moving sun effect, slowly orbit the camera without external controls or assets, animate continuously, and handle responsive resize."
+    },
+    {
+      "id": "scene-museum-tour",
+      "category": "scene-composition",
+      "prompt": "Create a standalone Three.js index.html showing a small museum with three distinct exhibit rooms connected by doorways. Add sculptures made from primitive geometry, wall labels using HTML overlays, warm and cool lighting zones, an automatic camera tour between exhibits, pause and resume controls, and responsive resize handling. Use no external assets."
+    },
+    {
+      "id": "scene-weather-diorama",
+      "category": "scene-composition",
+      "prompt": "Create a standalone Three.js index.html showing a stylized island weather diorama with ocean, shore, trees, clouds, and a lighthouse. Animate waves, clouds, and the lighthouse beam; include buttons to switch between sunny and stormy lighting states; frame the complete island clearly and handle resize. Use no external assets."
+    },
+    {
+      "id": "interaction-drag-layout",
+      "category": "interaction",
+      "prompt": "Create a standalone interactive Three.js index.html where the user drags colored furniture-like objects across a grid floor to arrange a room. Use raycasting and a drag plane, highlight the selected object, snap released objects to the grid, prevent pointer movement from selecting text, include a reset button, and handle resize correctly."
+    },
+    {
+      "id": "interaction-vertex-painter",
+      "category": "interaction",
+      "prompt": "Create a standalone interactive Three.js index.html with a subdivided plane that acts as a 3D tile painter. Provide four HTML color swatches, use raycasting so pointer clicks recolor individual tiles, show a hover preview, support a clear button, keep color state after hover ends, animate the scene, and handle resize."
+    },
+    {
+      "id": "controls-camera-modes",
+      "category": "controls",
+      "prompt": "Create a standalone Three.js vehicle playground where arrow keys drive a simple car with delta time. Number keys 1, 2, and 3 switch between chase, hood, and fixed overhead cameras; show the active camera in a HUD; smoothly update chase movement, keep the car inside a marked area, animate continuously, and handle resize for every camera mode."
+    },
+    {
+      "id": "controls-touch-joysticks",
+      "category": "controls",
+      "prompt": "Create a standalone Three.js mobile-friendly arena with a player capsule-like mesh. Implement visible HTML touch controls with a movement pad and separate left and right camera buttons, also support WASD and arrow keys, normalize diagonal movement, use delta time, prevent page scrolling during touch input, and handle resize."
+    },
+    {
+      "id": "game-sequence-memory",
+      "category": "gameplay",
+      "prompt": "Create a standalone Three.js sequence-memory mini-game with four large colored 3D pads. Flash an increasing random sequence, accept raycast clicks only during the input phase, replay the sequence after each success, show round and status in a HUD, provide restart behavior after an error, animate pad feedback, and handle resize."
+    },
+    {
+      "id": "game-tower-defense",
+      "category": "gameplay",
+      "prompt": "Create a standalone Three.js lane-defense mini-game. Enemies periodically move along a visible curved or segmented path toward a base; clicking marked build spots places towers; towers rotate, acquire nearby enemies, and fire visible projectiles; update money, lives, wave, and score in a HUD; include win or loss feedback and resize handling."
+    },
+    {
+      "id": "render-transparency",
+      "category": "rendering",
+      "prompt": "Create a standalone Three.js index.html demonstrating transparency and blending with overlapping glass-like objects, an opaque reference object, a patterned procedural background, and particles visible through the transparent surfaces. Configure material opacity, depth behavior, and render order to minimize obvious artifacts; animate the objects and handle resize."
+    },
+    {
+      "id": "render-material-showcase",
+      "category": "rendering",
+      "prompt": "Create a standalone Three.js index.html material showcase with rows of objects demonstrating Lambert, Phong, Standard, Normal, and wireframe materials. Use procedural environment-like colors with no external assets, moving lights that reveal material differences, HTML buttons to pause motion and change background brightness, labels, and responsive resize handling."
+    },
+    {
+      "id": "simulation-particle-fountain",
+      "category": "simulation",
+      "prompt": "Create a standalone Three.js particle fountain simulation using BufferGeometry points or instancing. Emit many particles from a nozzle with randomized velocity, apply gravity, recycle particles when they hit the ground, vary color or size over lifetime, provide an HTML emission-rate slider, use delta time, and handle resize."
+    },
+    {
+      "id": "simulation-flocking",
+      "category": "simulation",
+      "prompt": "Create a standalone Three.js flocking simulation with at least 30 simple bird-like objects. Implement visible separation, alignment, and cohesion behavior with bounded or wrapping movement, orient each bird along its velocity, let pointer movement influence an attractor, include a pause toggle and bird count display, use delta time, and handle resize."
+    }
+  ]
+}
