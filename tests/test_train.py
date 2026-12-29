@@ -1,3 +1,4 @@
+import json
 from argparse import Namespace
 from pathlib import Path
 
@@ -5,7 +6,7 @@ import pytest
 import torch
 from datasets import Dataset
 
-from smollm2_lora import train
+from smollm2_lora import modeling, train
 
 
 class StubTokenizer:
@@ -33,6 +34,66 @@ class StubTrainer:
         self.output_dir = output_dir
 
 
+@pytest.mark.parametrize("completion_only,use_kl", [(False, False), (True, False), (True, True)])
+def test_sft_completion_only_loss(monkeypatch, tmp_path: Path, completion_only, use_kl) -> None:
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    alphabet = pre_tokenizers.ByteLevel.alphabet()
+    backend = Tokenizer(models.BPE({char: index for index, char in enumerate(alphabet)}, []))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="<pad>")
+    data_path = tmp_path / "train.jsonl"
+    data_path.write_text("{}\n", encoding="utf-8")
+    argv = ["train", "--data", str(data_path), "--output-dir", str(tmp_path / "output")]
+    if completion_only:
+        argv.append("--completion-only-loss")
+    if use_kl:
+        argv += ["--sft-kl-coef", "0.1"]
+    monkeypatch.setattr("sys.argv", argv)
+    monkeypatch.setattr(train, "load_tokenizer", lambda model_id: tokenizer)
+    monkeypatch.setattr(tokenizer, "save_pretrained", lambda output_dir: None)
+    monkeypatch.setattr(train, "load_base_model", lambda *args, **kwargs: object())
+    monkeypatch.setattr(train, "prepare_model_for_kbit_training", lambda model, **kwargs: model)
+    monkeypatch.setattr(train, "load_dataset", lambda *args, **kwargs: [{"messages": []}])
+    monkeypatch.setattr(train, "SFTConfig", lambda **kwargs: kwargs)
+    calls = []
+
+    def make_trainer(**kwargs):
+        calls.append(kwargs)
+        return StubTrainer(**kwargs)
+
+    monkeypatch.setattr(train, "SFTTrainer", make_trainer)
+    monkeypatch.setattr(train, "KLSFTTrainer", make_trainer)
+    train.main()
+
+    collator = calls[0].get("data_collator")
+    if not completion_only:
+        assert collator is None
+        return
+    prefix = (
+        "<|im_start|>system\nrules<|im_end|>\n"
+        "<|im_start|>user\nquestion<|im_end|>\n"
+        "<|im_start|>assistant\nold answer<|im_end|>\n"
+        "<|im_start|>user\nnew question<|im_end|>\n"
+        "<|im_start|>assistant\n"
+    )
+    completion = "final answer<|im_end|>"
+    ids = tokenizer(prefix + completion)["input_ids"]
+    labels = collator([{"input_ids": ids}])["labels"][0].tolist()
+    prefix_length = len(tokenizer(prefix)["input_ids"])
+    assert labels[:prefix_length] == [-100] * prefix_length
+    assert labels[prefix_length:] == ids[prefix_length:]
+
+
+@pytest.mark.parametrize("mode", ["--dpo", "--rlvr-browser"])
+def test_completion_only_loss_rejects_non_sft_modes(monkeypatch, capsys, mode):
+    monkeypatch.setattr("sys.argv", ["train", "--completion-only-loss", mode])
+    with pytest.raises(SystemExit):
+        train.parse_args()
+    assert "--completion-only-loss is only supported for SFT" in capsys.readouterr().err
+
+
 def test_sft_continues_init_adapter(monkeypatch, tmp_path: Path) -> None:
     data_path = tmp_path / "train.jsonl"
     data_path.write_text("{}\n", encoding="utf-8")
@@ -50,6 +111,7 @@ def test_sft_continues_init_adapter(monkeypatch, tmp_path: Path) -> None:
         batch_size=1,
         gradient_accumulation_steps=1,
         seed=42,
+        base_fp16=False,
         rlvr_browser=False,
         dpo=False,
         init_adapter=str(adapter_path),
@@ -110,6 +172,7 @@ def test_dpo_continues_init_adapter(monkeypatch, tmp_path: Path) -> None:
         batch_size=1,
         gradient_accumulation_steps=1,
         seed=42,
+        base_fp16=False,
         rlvr_browser=False,
         dpo=True,
         init_adapter=str(adapter_path),
@@ -196,6 +259,95 @@ def test_mode_specific_defaults(monkeypatch, dpo, expected):
     monkeypatch.setattr("sys.argv", ["train"] + (["--dpo"] if dpo else []))
     args = train.parse_args()
     assert (args.max_seq_length, args.max_prompt_length, args.epochs) == expected
+    assert args.base_fp16 is False
+
+
+@pytest.mark.parametrize("mode", ["--dpo", "--rlvr-browser"])
+def test_base_fp16_rejects_non_sft_modes(monkeypatch, capsys, mode):
+    monkeypatch.setattr("sys.argv", ["train", "--base-fp16", mode])
+    with pytest.raises(SystemExit):
+        train.parse_args()
+    assert "--base-fp16 is only supported for SFT" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FP16 mixed-precision training requires CUDA")
+@pytest.mark.parametrize("use_kl", [False, True])
+def test_sft_fp16_base_training_and_continuation(monkeypatch, tmp_path: Path, use_kl) -> None:
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
+
+    data_path = tmp_path / "train.jsonl"
+    data_path.write_text(json.dumps({"messages": [
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "answer"},
+    ]}) + "\n", encoding="utf-8")
+    backend = Tokenizer(WordLevel(
+        {"[UNK]": 0, "[EOS]": 1, "task": 2, "answer": 3}, unk_token="[UNK]",
+    ))
+    backend.pre_tokenizer = Whitespace()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="[UNK]", eos_token="[EOS]", pad_token="[EOS]",
+    )
+    tokenizer.chat_template = (
+        "{% for message in messages %}{{ message['content'] }} "
+        "{% endfor %}{{ eos_token }}"
+    )
+    model_path = tmp_path / "tiny-model"
+    LlamaForCausalLM(LlamaConfig(
+        vocab_size=4, hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+        num_attention_heads=2, num_key_value_heads=2, max_position_embeddings=32,
+    )).save_pretrained(model_path)
+
+    class CheckTraining:
+        def train(self, *args, **kwargs):
+            parameters = dict(self.model.named_parameters())
+            base = {name: p for name, p in parameters.items() if "lora_" not in name}
+            adapter = {name: p for name, p in parameters.items()
+                       if "lora_" in name and p.requires_grad}
+            assert base and adapter
+            assert all(p.dtype == torch.float16 and not p.requires_grad for p in base.values())
+            assert all(p.dtype == torch.float32 for p in adapter.values())
+            before = {name: p.detach().clone() for name, p in adapter.items()}
+            assert self.args.fp16 and not self.args.bf16
+            result = super().train(*args, **kwargs)
+            assert any(not torch.equal(p, before[name]) for name, p in adapter.items())
+            assert all(p.dtype == torch.float16 for p in base.values())
+            return result
+
+    class CheckingTrainer(CheckTraining, train.SFTTrainer):
+        pass
+
+    class CheckingKLTrainer(CheckTraining, train.KLSFTTrainer):
+        pass
+
+    def load_tiny_model(model_id, *, training, base_fp16):
+        assert training and base_fp16
+        return modeling.load_base_model(str(model_path), training=training, base_fp16=base_fp16)
+
+    monkeypatch.setattr(train, "load_tokenizer", lambda model_id: tokenizer)
+    monkeypatch.setattr(train, "load_base_model", load_tiny_model)
+    monkeypatch.setattr(
+        train, "prepare_model_for_kbit_training",
+        lambda *args, **kwargs: pytest.fail("FP16 weights must not be cast to FP32"),
+    )
+    monkeypatch.setattr(train, "SFTTrainer", CheckingTrainer)
+    monkeypatch.setattr(train, "KLSFTTrainer", CheckingKLTrainer)
+    first_output = tmp_path / "first"
+    for output, init_adapter in [(first_output, None), (tmp_path / "continued", first_output)]:
+        argv = [
+            "train", "--data", str(data_path), "--output-dir", str(output),
+            "--base-fp16", "--max-steps", "10", "--batch-size", "1",
+            "--gradient-accumulation-steps", "1", "--max-seq-length", "32",
+        ]
+        if init_adapter is not None:
+            argv += ["--init-adapter", str(init_adapter)]
+        if use_kl:
+            argv += ["--sft-kl-coef", "0.1"]
+        monkeypatch.setattr("sys.argv", argv)
+        train.main()
+        assert (output / "adapter_model.safetensors").is_file()
 
 
 def test_new_adapter_defaults_to_larger_lora() -> None:

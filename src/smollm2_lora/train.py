@@ -8,7 +8,15 @@ import torch
 from datasets import load_dataset
 from peft import LoraConfig, PeftModel, prepare_model_for_kbit_training
 from transformers import set_seed
-from trl import DPOConfig, DPOTrainer, GRPOConfig, GRPOTrainer, SFTConfig, SFTTrainer
+from trl import (
+    DataCollatorForCompletionOnlyLM,
+    DPOConfig,
+    DPOTrainer,
+    GRPOConfig,
+    GRPOTrainer,
+    SFTConfig,
+    SFTTrainer,
+)
 
 from smollm2_lora import DEFAULT_MODEL_ID
 from smollm2_lora.browser_reward import BrowserRewardBatch, BrowserRewardFunction
@@ -24,6 +32,7 @@ from smollm2_lora.modeling import (
     load_tokenizer,
     non_ascii_token_ids,
 )
+from smollm2_lora.sft_kl import KLSFTTrainer, validate_sft_kl_coefficient
 
 DEFAULT_LORA_RANK = 32
 DEFAULT_LORA_ALPHA = 64
@@ -59,16 +68,32 @@ def validate_continuation_dimensions(args: argparse.Namespace, adapter_path: Pat
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Fine-tune SmolLM2-1.7B-Instruct with QLoRA.")
+    parser = argparse.ArgumentParser(description="Fine-tune SmolLM2-1.7B-Instruct with LoRA.")
     parser.add_argument("--model-id", default=DEFAULT_MODEL_ID)
     parser.add_argument("--data", default="data/train.jsonl")
     parser.add_argument("--output-dir", default="outputs/smollm2-support-lora")
     parser.add_argument("--epochs", type=float, help="Defaults: SFT 10, DPO 1; GRPO uses a bounded step budget.")
     parser.add_argument("--max-steps", type=int, default=-1)
     parser.add_argument("--learning-rate", type=float, default=2e-4, help="SFT learning rate.")
+    parser.add_argument(
+        "--sft-kl-coef",
+        type=float,
+        default=0.0,
+        help="KL penalty against the starting policy for SFT; 0 disables it (default).",
+    )
     parser.add_argument("--max-seq-length", type=int, help="Total prompt + answer tokens: DPO defaults to 2048, SFT to 1024.")
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--gradient-accumulation-steps", type=int, default=2)
+    parser.add_argument(
+        "--base-fp16",
+        action="store_true",
+        help="For SFT, load unquantized FP16 base weights instead of the default 4-bit base.",
+    )
+    parser.add_argument(
+        "--completion-only-loss",
+        action="store_true",
+        help="For SFT, train only on the final assistant completion.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--lora-rank", type=int,
@@ -145,6 +170,16 @@ def parse_args() -> argparse.Namespace:
         args.max_prompt_length = 256 if args.dpo else 128
     if args.dpo_preflight_only and not args.dpo:
         parser.error("--dpo-preflight-only requires --dpo")
+    if args.base_fp16 and (args.dpo or args.rlvr_browser):
+        parser.error("--base-fp16 is only supported for SFT.")
+    if args.completion_only_loss and (args.dpo or args.rlvr_browser):
+        parser.error("--completion-only-loss is only supported for SFT.")
+    try:
+        validate_sft_kl_coefficient(args.sft_kl_coef)
+    except ValueError as error:
+        parser.error(str(error))
+    if args.sft_kl_coef > 0 and (args.dpo or args.rlvr_browser):
+        parser.error("--sft-kl-coef is only supported for SFT.")
     return args
 
 
@@ -221,10 +256,13 @@ def main() -> None:
         dataset, eval_dataset = prepare_dpo_data(args, dataset, tokenizer)
         if args.dpo_preflight_only:
             return
-    model = prepare_model_for_kbit_training(
-        load_base_model(args.model_id, training=True),
-        use_gradient_checkpointing=not args.rlvr_browser,
-    )
+    if args.base_fp16:
+        model = load_base_model(args.model_id, training=True, base_fp16=True)
+    else:
+        model = prepare_model_for_kbit_training(
+            load_base_model(args.model_id, training=True),
+            use_gradient_checkpointing=not args.rlvr_browser,
+        )
     if args.init_adapter:
         model = PeftModel.from_pretrained(model, str(adapter_path), is_trainable=True)
         if args.dpo:
@@ -393,23 +431,47 @@ def main() -> None:
         per_device_train_batch_size=args.batch_size,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         gradient_checkpointing=True,
+        gradient_checkpointing_kwargs={"use_reentrant": False} if args.base_fp16 else None,
         max_seq_length=args.max_seq_length,
         logging_steps=1,
         save_strategy="epoch" if args.max_steps < 0 else "steps",
         save_steps=10,
         optim="paged_adamw_8bit",
-        bf16=compute_dtype() == torch.bfloat16,
-        fp16=compute_dtype() == torch.float16,
+        bf16=not args.base_fp16 and compute_dtype() == torch.bfloat16,
+        fp16=args.base_fp16 or compute_dtype() == torch.float16,
         report_to="none",
         seed=args.seed,
         dataset_num_proc=1,
     )
-    trainer = SFTTrainer(
+    sft_kl_coef = getattr(args, "sft_kl_coef", 0.0)
+    trainer_class = KLSFTTrainer if sft_kl_coef > 0 else SFTTrainer
+    trainer_kwargs = {}
+    if getattr(args, "completion_only_loss", False):
+        trainer_kwargs["data_collator"] = DataCollatorForCompletionOnlyLM(
+            response_template="<|im_start|>assistant\n",
+            tokenizer=tokenizer,
+        )
+    if sft_kl_coef > 0:
+        reference_adapter_name = None
+        if args.init_adapter:
+            model.load_adapter(
+                str(adapter_path),
+                adapter_name="sft_kl_reference",
+                is_trainable=False,
+            )
+            model.set_adapter("default")
+            reference_adapter_name = "sft_kl_reference"
+        trainer_kwargs.update({
+            "kl_coefficient": sft_kl_coef,
+            "reference_adapter_name": reference_adapter_name,
+        })
+    trainer = trainer_class(
         model=model,
         args=training_config,
         train_dataset=dataset,
         peft_config=None if args.init_adapter else lora_config,
         processing_class=tokenizer,
+        **trainer_kwargs,
     )
     trainer.train()
     trainer.save_model(args.output_dir)

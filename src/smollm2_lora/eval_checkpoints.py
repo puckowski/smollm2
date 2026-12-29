@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from smollm2_lora import DEFAULT_MODEL_ID
+from smollm2_lora.beam_sampling import add_beam_sampling_arguments, resolve_beam_sampling_arguments
 
 COMPARISON_METRICS = (
     "pass_rate",
@@ -49,12 +50,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--prompts", type=Path)
     parser.add_argument("--include-steered-prompts", action="store_true")
     parser.add_argument("--max-new-tokens", type=int, default=1024)
-    parser.add_argument("--temperature", type=float, default=0.0)
+    add_beam_sampling_arguments(parser, default_beams=4)
+    parser.add_argument("--num-candidates", type=int, default=4)
     parser.add_argument("--ascii-only", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--threejs-html-prefix",
+        action="store_true",
+        help="Start inference with the standard Three.js HTML and importmap prefix.",
+    )
     parser.add_argument("--timeout-ms", type=int, default=15_000)
     parser.add_argument("--settle-ms", type=int, default=1_000)
     parser.add_argument("--skip-final", action="store_true")
-    return parser.parse_args()
+    args = parser.parse_args()
+    resolve_beam_sampling_arguments(parser, args)
+    return args
 
 
 def select_best(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -79,18 +88,26 @@ def _evaluate(adapter: Path, output_dir: Path, args: argparse.Namespace) -> dict
         args.model_id,
         "--max-new-tokens",
         str(args.max_new_tokens),
-        "--temperature",
-        str(args.temperature),
+        "--num-beams",
+        str(args.num_beams),
+        "--num-candidates",
+        str(args.num_candidates),
         "--timeout-ms",
         str(args.timeout_ms),
         "--settle-ms",
         str(args.settle_ms),
         "--ascii-only" if args.ascii_only else "--no-ascii-only",
     ]
+    if getattr(args, "low_temperature_beam_sampling", False):
+        command.append("--low-temperature-beam-sampling")
+    else:
+        command.extend(["--temperature", str(args.temperature)])
     if args.prompts:
         command.extend(("--prompts", str(args.prompts)))
     if args.include_steered_prompts:
         command.append("--include-steered-prompts")
+    if getattr(args, "threejs_html_prefix", False):
+        command.append("--threejs-html-prefix")
     subprocess.run(command, check=True)
     return json.loads((output_dir / "report.json").read_text(encoding="utf-8"))
 

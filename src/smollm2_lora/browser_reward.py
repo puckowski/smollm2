@@ -9,6 +9,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from smollm2_lora.robust_scoring import (
+    IMPORT_FAILURE_PATTERN,
+    SYNTAX_ERROR_PATTERN,
+    add_robust_scoring_argument,
+    analyze_canvas_visual,
+    calculate_robust_reward,
+    canvas_diff_fraction,
+    extract_script_code,
+    is_benign_browser_error,
+    robust_compatibility_score,
+    robust_quality_score,
+    robust_requirement_score,
+    robust_threejs_checks,
+    score_behavior_signals,
+    score_visual_metrics,
+    strip_js_comments,
+)
+
 WEIGHTS = {
     "loads": 0.25,
     "visual": 0.20,
@@ -41,6 +59,7 @@ class RewardBreakdown:
     camera_created: bool = False
     renderer_created: bool = False
     errors: tuple[str, ...] = ()
+    details: dict[str, Any] | None = None
 
 
 def extract_html(completion: str) -> str:
@@ -86,7 +105,17 @@ def _quality_score(html: str) -> float:
         bool(re.search(r"<!doctype\s+html", html, re.IGNORECASE)),
         _contains_any(html, (r"setAnimationLoop", r"requestAnimationFrame")),
         bool(re.search(r"addEventListener\s*\(\s*['\"]resize", html)),
-        not _contains_any(html, (r"\bTODO\b", r"\.\.\.", r"your[-_ ]?code[-_ ]?here")),
+        not _contains_any(
+            html,
+            (
+                r"\bTODO\b",
+                r"your[-_ ]?code[-_ ]?here",
+                r"<!--\s*\.\.\.\s*-->",
+                r"/\*\s*\.\.\.\s*\*/",
+                r"(?m)//[ \t]*\.\.\.[ \t]*$",
+                r">\s*\.\.\.\s*<",
+            ),
+        ),
     ]
     return sum(checks) / len(checks)
 
@@ -194,7 +223,13 @@ def _visible_color_count(page, canvas) -> int:
 
 
 class BrowserRewardScorer:
-    def __init__(self, *, timeout_ms: int = 15_000, settle_ms: int = 1_000) -> None:
+    def __init__(
+        self,
+        *,
+        timeout_ms: int = 15_000,
+        settle_ms: int = 1_000,
+        robust_scoring: bool = False,
+    ) -> None:
         try:
             from playwright.sync_api import sync_playwright
         except ImportError as error:
@@ -206,6 +241,7 @@ class BrowserRewardScorer:
 
         self.timeout_ms = timeout_ms
         self.settle_ms = settle_ms
+        self.robust_scoring = robust_scoring
         self._playwright = sync_playwright().start()
         self._browser = self._playwright.chromium.launch(headless=True)
         atexit.register(self.close)
@@ -219,6 +255,8 @@ class BrowserRewardScorer:
             self._playwright = None
 
     def score(self, completion: str, prompt: str = "") -> RewardBreakdown:
+        if self.robust_scoring:
+            return self._score_robust(completion, prompt)
         from playwright.sync_api import Error as PlaywrightError
 
         html = extract_html(completion)
@@ -359,14 +397,228 @@ class BrowserRewardScorer:
             errors=tuple(errors),
         )
 
+    def _score_robust(self, completion: str, prompt: str = "") -> RewardBreakdown:
+        from playwright.sync_api import Error as PlaywrightError
+
+        html = extract_html(completion)
+        ascii_only = html.isascii()
+        raw_script = extract_script_code(html)
+        script_code = strip_js_comments(raw_script)
+        has_javascript = bool(raw_script.strip())
+        complete_document = all(
+            re.search(pattern, html, re.IGNORECASE)
+            for pattern in (r"<!doctype\s+html", r"</script\s*>", r"</body\s*>", r"</html\s*>")
+        )
+        valid_imports, scene_created, camera_created, renderer_created, render_called = (
+            robust_threejs_checks(html, script_code)
+        )
+        missing_core = not (
+            scene_created and camera_created and renderer_created and render_called
+        )
+        compatibility = robust_compatibility_score(html, script_code)
+        quality = robust_quality_score(html, script_code)
+
+        raw_errors: list[str] = []
+        early_raw_errors = 0
+        blank_canvas = True
+        loads = 0.0
+        visual = 0.0
+        behavior = 0.0
+        visual_metrics: dict[str, float] = {}
+        animation_active = False
+        interaction_canvas_changed = False
+        hud_changed = False
+        resize_worked = False
+
+        viewport = {"width": 800, "height": 600}
+        page = self._browser.new_page(viewport=viewport)
+        page.set_default_timeout(self.timeout_ms)
+        page.on(
+            "console",
+            lambda message: raw_errors.append(f"console: {message.text}")
+            if message.type == "error"
+            else None,
+        )
+        page.on("pageerror", lambda error: raw_errors.append(f"pageerror: {error}"))
+        page.on("requestfailed", lambda request: raw_errors.append(f"requestfailed: {request.url}"))
+        try:
+            page.set_content(html, wait_until="load", timeout=self.timeout_ms)
+            page.evaluate(
+                """() => new Promise(resolve => requestAnimationFrame(
+                    () => requestAnimationFrame(resolve)
+                ))"""
+            )
+            early_raw_errors = len([err for err in raw_errors if not is_benign_browser_error(err)])
+            page.wait_for_timeout(self.settle_ms)
+            canvas_count = page.locator("canvas").count()
+            loads = float(canvas_count > 0)
+            if canvas_count:
+                canvas = page.locator("canvas").first
+                visual_metrics, canvas_t0 = analyze_canvas_visual(page, canvas, viewport)
+                visual, blank_canvas = score_visual_metrics(visual_metrics)
+
+                # Phase A: passive animation check on the canvas itself.
+                page.wait_for_timeout(max(120, min(self.settle_ms, 350)))
+                canvas_t1 = base64.b64encode(canvas.screenshot()).decode("ascii")
+                animation_diff = canvas_diff_fraction(page, canvas_t0, canvas_t1)
+                animation_active = animation_diff > 0.001
+
+                # Phase B: interactive input check (pointer, keyboard, and UI controls).
+                hud_before = page.evaluate("() => (document.body.innerText || '').trim()")
+                bounds = canvas.bounding_box()
+                if bounds:
+                    for x_frac, y_frac in (
+                        (0.25, 0.5),
+                        (0.5, 0.5),
+                        (0.75, 0.5),
+                        (0.5, 0.35),
+                        (0.5, 0.65),
+                    ):
+                        page.mouse.move(
+                            bounds["x"] + bounds["width"] * x_frac,
+                            bounds["y"] + bounds["height"] * y_frac,
+                        )
+                    for x_frac, y_frac in ((0.5, 0.5), (0.35, 0.5), (0.65, 0.5)):
+                        page.mouse.click(
+                            bounds["x"] + bounds["width"] * x_frac,
+                            bounds["y"] + bounds["height"] * y_frac,
+                        )
+                for key in ("KeyW", "ArrowUp", "KeyD", "Space"):
+                    page.keyboard.down(key)
+                    page.wait_for_timeout(80)
+                    page.keyboard.up(key)
+                for key in ("Digit1", "Digit2", "KeyR", "Enter"):
+                    page.keyboard.press(key)
+                if bounds:
+                    page.keyboard.down("Shift")
+                    page.mouse.click(
+                        bounds["x"] + bounds["width"] * 0.5,
+                        bounds["y"] + bounds["height"] * 0.5,
+                    )
+                    page.keyboard.up("Shift")
+                buttons = page.locator("button:visible")
+                for button_idx in range(min(buttons.count(), 2)):
+                    try:
+                        buttons.nth(button_idx).click(timeout=500)
+                    except PlaywrightError:
+                        pass
+                page.wait_for_timeout(min(self.settle_ms, 200))
+                canvas_post = base64.b64encode(canvas.screenshot()).decode("ascii")
+                hud_after = page.evaluate("() => (document.body.innerText || '').trim()")
+                interaction_diff = canvas_diff_fraction(page, canvas_t1, canvas_post)
+                interaction_canvas_changed = interaction_diff > 0.002
+                hud_changed = hud_after != hud_before
+
+                # Phase C: live resize check.
+                errors_before_resize = len(
+                    [err for err in raw_errors if not is_benign_browser_error(err)]
+                )
+                box_before = canvas.bounding_box()
+                page.set_viewport_size({"width": 640, "height": 480})
+                page.evaluate(
+                    """() => new Promise(resolve => requestAnimationFrame(
+                        () => requestAnimationFrame(resolve)
+                    ))"""
+                )
+                box_after = canvas.bounding_box()
+                errors_after_resize = len(
+                    [err for err in raw_errors if not is_benign_browser_error(err)]
+                )
+                resize_worked = bool(
+                    errors_after_resize == errors_before_resize
+                    and box_before
+                    and box_after
+                    and (
+                        abs(box_after["width"] - 640) <= 24
+                        or box_after["width"] < box_before["width"] - 40
+                    )
+                )
+
+                behavior = score_behavior_signals(
+                    prompt,
+                    script_code,
+                    animation_active=animation_active,
+                    interaction_canvas_changed=interaction_canvas_changed,
+                    hud_changed=hud_changed,
+                    resize_worked=resize_worked,
+                )
+        except PlaywrightError as error:
+            raw_errors.append(f"browser: {error}")
+        finally:
+            page.close()
+
+        ignored_errors = [err for err in raw_errors if is_benign_browser_error(err)]
+        errors = [err for err in raw_errors if not is_benign_browser_error(err)]
+        syntax_failure = any(SYNTAX_ERROR_PATTERN.search(err) for err in errors)
+        runtime_exception = bool(errors) and not syntax_failure
+        early_runtime_exception = early_raw_errors > 0 and not syntax_failure
+        import_failure = any(IMPORT_FAILURE_PATTERN.search(err) for err in errors)
+        valid_imports = valid_imports and not import_failure
+
+        requirements, matched_reqs, missed_reqs = robust_requirement_score(
+            prompt, html, script_code, resize_worked=resize_worked if loads > 0 else False
+        )
+        missing_core_behavior = missing_core or requirements == 0
+        reward = calculate_robust_reward(
+            loads=loads,
+            visual=visual,
+            behavior=behavior,
+            requirements=requirements,
+            compatibility=compatibility,
+            quality=quality,
+            syntax_failure=syntax_failure,
+            runtime_exception=runtime_exception,
+            early_runtime_exception=early_runtime_exception,
+            blank_canvas=blank_canvas,
+            missing_core_behavior=missing_core_behavior,
+        )
+        return RewardBreakdown(
+            reward=reward,
+            loads=loads,
+            visual=visual,
+            behavior=behavior,
+            requirements=requirements,
+            compatibility=compatibility,
+            quality=quality,
+            syntax_failure=syntax_failure,
+            runtime_exception=runtime_exception,
+            early_runtime_exception=early_runtime_exception,
+            blank_canvas=blank_canvas,
+            missing_core_behavior=missing_core_behavior,
+            complete_document=complete_document,
+            ascii_only=ascii_only,
+            has_javascript=has_javascript,
+            valid_imports=valid_imports,
+            scene_created=scene_created,
+            camera_created=camera_created,
+            renderer_created=renderer_created,
+            errors=tuple(errors),
+            details={
+                "scoring_mode": "robust",
+                "visual_metrics": visual_metrics,
+                "animation_active": animation_active,
+                "interaction_canvas_changed": interaction_canvas_changed,
+                "hud_changed": hud_changed,
+                "resize_worked": resize_worked,
+                "matched_requirements": matched_reqs,
+                "missed_requirements": missed_reqs,
+                "ignored_errors": ignored_errors,
+            },
+        )
+
 
 def _browser_score_worker(
     requests: Any,
     responses: Any,
     timeout_ms: int,
     settle_ms: int,
+    robust_scoring: bool = False,
 ) -> None:
-    scorer = BrowserRewardScorer(timeout_ms=timeout_ms, settle_ms=settle_ms)
+    scorer = BrowserRewardScorer(
+        timeout_ms=timeout_ms,
+        settle_ms=settle_ms,
+        robust_scoring=robust_scoring,
+    )
     try:
         while True:
             request = requests.get()
@@ -388,10 +640,12 @@ class IsolatedBrowserRewardScorer:
         timeout_ms: int = 15_000,
         settle_ms: int = 1_000,
         hard_timeout_ms: int | None = None,
+        robust_scoring: bool = False,
     ) -> None:
         self.timeout_ms = timeout_ms
         self.settle_ms = settle_ms
         self.hard_timeout_ms = hard_timeout_ms or timeout_ms * 2 + settle_ms + 5_000
+        self.robust_scoring = robust_scoring
         self._context = multiprocessing.get_context("spawn")
         self._requests: Any = None
         self._responses: Any = None
@@ -406,7 +660,13 @@ class IsolatedBrowserRewardScorer:
         self._responses = self._context.Queue()
         self._process = self._context.Process(
             target=_browser_score_worker,
-            args=(self._requests, self._responses, self.timeout_ms, self.settle_ms),
+            args=(
+                self._requests,
+                self._responses,
+                self.timeout_ms,
+                self.settle_ms,
+                self.robust_scoring,
+            ),
             daemon=True,
         )
         self._process.start()
@@ -487,9 +747,16 @@ def prompt_text(prompt: Any) -> str:
 
 
 class BrowserRewardBatch:
-    def __init__(self, *, timeout_ms: int = 15_000, settle_ms: int = 1_000) -> None:
+    def __init__(
+        self,
+        *,
+        timeout_ms: int = 15_000,
+        settle_ms: int = 1_000,
+        robust_scoring: bool = False,
+    ) -> None:
         self.timeout_ms = timeout_ms
         self.settle_ms = settle_ms
+        self.robust_scoring = robust_scoring
         self._scorer: BrowserRewardScorer | None = None
         self._key: tuple[tuple[str, str], ...] | None = None
         self._results: list[RewardBreakdown] = []
@@ -505,6 +772,7 @@ class BrowserRewardBatch:
             self._scorer = BrowserRewardScorer(
                 timeout_ms=self.timeout_ms,
                 settle_ms=self.settle_ms,
+                robust_scoring=self.robust_scoring,
             )
         self._key = key
         self._results = [self._scorer.score(completion, prompt) for completion, prompt in key]
@@ -519,6 +787,7 @@ class BrowserRewardFunction:
         batch: BrowserRewardBatch | None = None,
         timeout_ms: int = 15_000,
         settle_ms: int = 1_000,
+        robust_scoring: bool = False,
     ) -> None:
         if kind not in {"javascript", "quality"}:
             raise ValueError(f"Unknown browser reward kind: {kind}")
@@ -527,6 +796,7 @@ class BrowserRewardFunction:
         self._batch = batch or BrowserRewardBatch(
             timeout_ms=timeout_ms,
             settle_ms=settle_ms,
+            robust_scoring=robust_scoring,
         )
 
     def __call__(self, completions: list[Any], prompts: list[Any], **_: Any) -> list[float]:
@@ -542,8 +812,13 @@ def main() -> None:
     parser.add_argument("--prompt", default="Create a correct standalone Three.js example.")
     parser.add_argument("--timeout-ms", type=int, default=15_000)
     parser.add_argument("--settle-ms", type=int, default=1_000)
+    add_robust_scoring_argument(parser)
     args = parser.parse_args()
-    scorer = BrowserRewardScorer(timeout_ms=args.timeout_ms, settle_ms=args.settle_ms)
+    scorer = BrowserRewardScorer(
+        timeout_ms=args.timeout_ms,
+        settle_ms=args.settle_ms,
+        robust_scoring=args.robust_scoring,
+    )
     try:
         result = scorer.score(args.html.read_text(encoding="utf-8"), args.prompt)
     finally:

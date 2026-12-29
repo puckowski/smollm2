@@ -8,6 +8,7 @@ from smollm2_lora.browser_reward import (
     IsolatedBrowserRewardScorer,
     RewardBreakdown,
     _threejs_checks,
+    _quality_score,
     calculate_reward,
     completion_text,
     extract_html,
@@ -29,6 +30,25 @@ def test_weighted_reward() -> None:
         quality=1,
     )
     assert reward == 1
+
+
+def test_quality_score_does_not_treat_spread_or_display_ellipsis_as_placeholder() -> None:
+    html = """<!doctype html><body><div>Growing...</div><script>
+    const expanded = [...items];
+    requestAnimationFrame(() => {});
+    addEventListener('resize', () => {});
+    </script></body></html>"""
+
+    assert _quality_score(html) == 1
+
+
+def test_quality_score_rejects_explicit_ellipsis_placeholder() -> None:
+    html = """<!doctype html><body><script>
+    requestAnimationFrame(() => {});
+    addEventListener('resize', () => {});
+    </script><!-- ... --></body></html>"""
+
+    assert _quality_score(html) == 0.75
 
 
 def test_hard_reward_gates() -> None:

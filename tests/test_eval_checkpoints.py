@@ -1,5 +1,8 @@
+import json
+from argparse import Namespace
 from pathlib import Path
 
+from smollm2_lora import eval_checkpoints
 from smollm2_lora.eval_checkpoints import checkpoint_paths, comparison_rows, select_best
 
 
@@ -46,3 +49,44 @@ def test_checkpoint_selection_can_keep_sft_baseline():
     assert select_best([worse, tied, baseline])["name"] == "baseline"
     better = {**baseline, "name": "checkpoint-30", "pass_rate": 0.75}
     assert select_best([baseline, better])["name"] == "checkpoint-30"
+
+
+def test_checkpoint_evaluation_forwards_decoding_settings(
+    monkeypatch, tmp_path: Path
+) -> None:
+    adapter = tmp_path / "adapter"
+    output_dir = tmp_path / "evaluation"
+    output_dir.mkdir()
+    (output_dir / "report.json").write_text(
+        json.dumps({"summary": {"pass_rate": 0.5}}),
+        encoding="utf-8",
+    )
+    args = Namespace(
+        model_id="model",
+        max_new_tokens=1572,
+        temperature=0.0,
+        num_beams=4,
+        num_candidates=1,
+        ascii_only=True,
+        timeout_ms=15_000,
+        settle_ms=1_000,
+        prompts=None,
+        include_steered_prompts=False,
+    )
+    commands = []
+    monkeypatch.setattr(
+        eval_checkpoints.subprocess,
+        "run",
+        lambda command, check: commands.append(command),
+    )
+
+    summary = eval_checkpoints._evaluate(adapter, output_dir, args)
+
+    assert summary == {"summary": {"pass_rate": 0.5}}
+    assert commands[0][commands[0].index("--num-beams") + 1] == "4"
+    assert commands[0][commands[0].index("--num-candidates") + 1] == "1"
+    args.low_temperature_beam_sampling = True
+    args.temperature = 0.1
+    eval_checkpoints._evaluate(adapter, output_dir, args)
+    assert "--low-temperature-beam-sampling" in commands[1]
+    assert "--temperature" not in commands[1]
